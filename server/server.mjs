@@ -21,7 +21,24 @@ const SITE_URL = (process.env.SITE_URL || `http://localhost:${PORT}`).replace(/\
 const COOKIE_SECURE = process.env.COOKIE_SECURE === "1";
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || "";
 const MP_WEBHOOK_SECRET = process.env.MP_WEBHOOK_SECRET || "";
+let mpKind = !MP_ACCESS_TOKEN ? "sin_credenciales" : (MP_ACCESS_TOKEN.startsWith("TEST-") ? "prueba" : "produccion");
+let mpUseSandbox = mpKind === "prueba";
 const MP_API = (process.env.MP_API_BASE || "https://api.mercadopago.com").replace(/\/$/, ""); // solo se cambia para pruebas locales
+async function classifyMpAccount() {
+  if (!MP_ACCESS_TOKEN) return;
+  try {
+    const r = await fetch(`${MP_API}/users/me`, { headers: { Authorization: `Bearer ${MP_ACCESS_TOKEN}` } });
+    if (!r.ok) return;
+    const u = await r.json();
+    const tags = Array.isArray(u.tags) ? u.tags : [];
+    const isTest = tags.includes("test_user") || Boolean(u.test_data?.test_user) || String(u.nickname || "").startsWith("TESTUSER");
+    if (isTest) { mpUseSandbox = true; mpKind = "prueba"; }
+  } catch {
+    console.error("No se pudo clasificar la cuenta de Mercado Pago");
+  }
+}
+const mpReady = classifyMpAccount();
+
 const MP_STATEMENT = (process.env.MP_STATEMENT_DESCRIPTOR || "BOOTIK").slice(0, 22);
 const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
 const SESSION_HOURS = 12;
@@ -214,6 +231,7 @@ async function createCheckout(body) {
 
   let redirect;
   if (MP_ACCESS_TOKEN) {
+    await mpReady;
     const back = (s) => `${SITE_URL}/pedido.html?id=${id}&k=${key}&r=${s}`;
     const pref = {
       items: items.map((i) => ({ id: i.id, title: `${i.name}${i.variant ? ` (${i.variant})` : ""}`.slice(0, 250), description: i.unit, quantity: i.qty, unit_price: i.price, currency_id: "MXN" })),
@@ -231,12 +249,12 @@ async function createCheckout(body) {
       body: JSON.stringify(pref),
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok || !j.init_point) {
+    if (!r.ok || !(j.init_point || j.sandbox_init_point)) {
       console.error("MP preference error", r.status, j?.message || j?.error);
       throw Object.assign(new Error("No se pudo iniciar el pago con Mercado Pago. Intenta de nuevo o escríbenos por WhatsApp."), { status: 502 });
     }
     order.mp.preferenceId = j.id;
-    redirect = MP_ACCESS_TOKEN.startsWith("TEST-") ? j.sandbox_init_point || j.init_point : j.init_point;
+    redirect = mpUseSandbox ? (j.sandbox_init_point || j.init_point) : (j.init_point || j.sandbox_init_point);
   } else {
     order.status = "demo_sin_pago";
     redirect = `/pedido.html?id=${id}&k=${key}&r=demo`;
@@ -301,7 +319,7 @@ async function route(req, res) {
   if (m !== "GET" && m !== "HEAD" && p !== "/api/mp/webhook" && !sameOrigin(req)) return send(res, 403, { error: "Origen no permitido" });
 
   // Público
-  if (p === "/api/health") return send(res, 200, { ok: true, mercadoPago: MP_ACCESS_TOKEN ? (MP_ACCESS_TOKEN.startsWith("TEST-") ? "prueba" : "produccion") : "sin_credenciales" });
+  if (p === "/api/health") return send(res, 200, { ok: true, mercadoPago: mpKind });
   if (m === "GET" && p === "/api/public/site") return send(res, 200, await readStore("site"), { "Cache-Control": "public, max-age=60" });
   if (m === "GET" && p === "/api/public/gallery") {
     const g = await readStore("gallery");
@@ -346,7 +364,7 @@ async function route(req, res) {
   const s = getSession(req);
   if (p.startsWith("/api/admin/")) {
     if (!s) return send(res, 401, { error: "Inicia sesión" });
-    if (m === "GET" && p === "/api/admin/me") return send(res, 200, { user: s.user, mercadoPago: MP_ACCESS_TOKEN ? (MP_ACCESS_TOKEN.startsWith("TEST-") ? "prueba" : "produccion") : "sin_credenciales" });
+    if (m === "GET" && p === "/api/admin/me") return send(res, 200, { user: s.user, mercadoPago: mpKind });
     if (m === "GET" && p === "/api/admin/site") return send(res, 200, await readStore("site"));
     if (m === "PUT" && p === "/api/admin/site") { const d = cleanSite(await readBody(req), await readStore("site")); await writeStore("site", d); return send(res, 200, d); }
     if (m === "GET" && p === "/api/admin/products") return send(res, 200, await readStore("products"));
@@ -388,6 +406,9 @@ if (startedAsMain || process.env.pm_id !== undefined) {
       if (!res.headersSent) send(res, e.status || 500, { error: e.status ? e.message : "Error interno" });
     });
   }).listen(PORT, HOST, () => {
-    console.log(`BOOTIK API en http://${HOST}:${PORT}  datos=${DATA_DIR}  MercadoPago=${MP_ACCESS_TOKEN ? "configurado" : "MODO DEMO (sin credenciales)"}`);
+    classifyMpAccount().then(() => {
+      console.log(`BOOTIK API en http://${HOST}:${PORT}  datos=${DATA_DIR}  MercadoPago=${mpKind}`);
+    });
   });
 }
+
